@@ -91,9 +91,8 @@ describe("matchesSearch (D26: the server's search rules)", () => {
     expect(matchesSearch(bm("Résumé", url), "é")).toBe(true);
   });
 
-  // F1: the bug is still present (web/src/search.ts strips the URL fragment, but the server searches the full
-  // url, D21). `it.fails` passes while the bug exists and fails once it is fixed; then change it to `it`.
-  it.fails("F1: matches a term found only in the URL fragment", () => {
+  // F1 regression: the URL fragment must be searched too, because the server searches the full url (D21).
+  it("F1: matches a term found only in the URL fragment", () => {
     const withFragment = bm("Docs", "https://a.com/p#frag");
     expect(matchesSearch(withFragment, "frag")).toBe(true);
     expect(matchesSearch(withFragment, "#frag")).toBe(true);
