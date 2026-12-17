@@ -31,20 +31,115 @@ jobs:
 
       # Each check runs even if an earlier one failed, so one run reports every problem.
       - name: Type-check server
+        id: typecheck_server
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx --no -- tsc -p server/tsconfig.json
 
       - name: Type-check and build web
+        id: build_web
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run build -w web
 
+      # npm is called on the workspace directly: through the root scripts, a second npm would
+      # consume the reporter flags. Paths are relative to the workspace folder.
       - name: Test server
+        id: test_server
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run test:server
+        run: >-
+          npm test -w server --
+          --reporter=default --reporter=junit
+          --outputFile.junit=../reports/results/junit-server.xml
 
       - name: Test web
+        id: test_web
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run test:web
+        run: >-
+          npm test -w web --
+          --reporter=default --reporter=junit
+          --outputFile.junit=../reports/results/junit-web.xml
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-pr-${{ github.event.pull_request.number }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/results/junit-server.xml
+            reports/results/junit-web.xml
+          if-no-files-found: error
+          retention-days: 14
+
+      # always() also covers cancelled runs, so the table can show "cancelled". This step only
+      # reports: the job result still comes from the checks above.
+      - name: Write execution summary
+        if: ${{ always() }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          TYPECHECK_SERVER: ${{ steps.typecheck_server.outcome }}
+          BUILD_WEB: ${{ steps.build_web.outcome }}
+          TEST_SERVER: ${{ steps.test_server.outcome }}
+          TEST_WEB: ${{ steps.test_web.outcome }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const env = process.env;
+          const KEYS = ["tests", "failures", "errors", "skipped"];
+          const ICONS = { success: "✅", failure: "❌", skipped: "⏭️", cancelled: "🚫" };
+          const status = (outcome) =>
+            ICONS[outcome] ? `${ICONS[outcome]} ${outcome}` : "not available";
+
+          // Adds up the <testsuite> elements only. The <testsuites> root repeats the same totals,
+          // so reading both would count every test twice.
+          function readJUnit(file) {
+            try {
+              const xml = fs.readFileSync(file, "utf8");
+              if (!xml.trimEnd().endsWith("</testsuites>")) throw new Error("incomplete XML");
+              const suites = xml.match(/<testsuite\s[^>]*>/g);
+              if (!suites) throw new Error("no test suites");
+              return KEYS.map((key) =>
+                suites.reduce((sum, tag) => {
+                  const value = tag.match(new RegExp(`\\s${key}="(\\d+)"`));
+                  if (!value) throw new Error(`missing attribute: ${key}`);
+                  return sum + Number(value[1]);
+                }, 0),
+              );
+            } catch (error) {
+              console.log(`::warning::Cannot read ${file}: ${error.message}`);
+              return null;
+            }
+          }
+
+          const server = readJUnit("reports/results/junit-server.xml");
+          const web = readJUnit("reports/results/junit-web.xml");
+          // A total is only valid when both reports were read.
+          const total = server && web ? server.map((n, i) => n + web[i]) : null;
+          const row = (label, counts) =>
+            `| ${label} | ${(counts ?? KEYS.map(() => "not available")).join(" | ")} |`;
+
+          fs.appendFileSync(env.GITHUB_STEP_SUMMARY, [
+            "## Checks: execution summary",
+            "",
+            `- **Pull Request:** #${env.PR_NUMBER}`,
+            `- **Commit SHA:** \`${env.HEAD_SHA}\``,
+            `- **Execution ID:** ${env.RUN_ID}`,
+            "",
+            "| Validation | Status |",
+            "|---|---|",
+            `| Backend type-check | ${status(env.TYPECHECK_SERVER)} |`,
+            `| Frontend build | ${status(env.BUILD_WEB)} |`,
+            `| Backend tests | ${status(env.TEST_SERVER)} |`,
+            `| Frontend tests | ${status(env.TEST_WEB)} |`,
+            "",
+            "| JUnit report | Total tests | Failures | Errors | Skipped |",
+            "|---|---|---|---|---|",
+            row("Backend", server),
+            row("Frontend", web),
+            row("**Total**", total),
+            "",
+          ].join("\n"));
+          EOF
 
   e2e:
     needs: checks
@@ -67,6 +162,7 @@ jobs:
         run: npm run e2e:install -- --with-deps
 
       - name: Run end-to-end tests
+        id: test_e2e
         run: npm run test:e2e
 
       - name: Upload Playwright artifacts
@@ -80,3 +176,48 @@ jobs:
             test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Write execution summary
+        if: ${{ !cancelled() }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          TEST_E2E: ${{ steps.test_e2e.outcome }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const env = process.env;
+          const KEYS = ["expected", "unexpected", "flaky", "skipped"];
+          const ICONS = { success: "✅", failure: "❌", skipped: "⏭️", cancelled: "🚫" };
+          const outcome = env.TEST_E2E;
+          const file = "reports/results/playwright.json";
+
+          let counts = KEYS.map(() => "not available");
+          let globalErrors = 0;
+          try {
+            const report = JSON.parse(fs.readFileSync(file, "utf8"));
+            const values = KEYS.map((key) => report.stats[key]);
+            if (!values.every(Number.isInteger)) throw new Error("missing stats");
+            counts = values;
+            globalErrors = report.errors?.length ?? 0;
+          } catch (error) {
+            console.log(`::warning::Cannot read ${file}: ${error.message}`);
+          }
+
+          fs.appendFileSync(env.GITHUB_STEP_SUMMARY, [
+            "## E2E: execution summary",
+            "",
+            `- **Pull Request:** #${env.PR_NUMBER}`,
+            `- **Commit SHA:** \`${env.HEAD_SHA}\``,
+            `- **Execution ID:** ${env.RUN_ID}`,
+            `- **End-to-end tests:** ${ICONS[outcome] ? `${ICONS[outcome]} ${outcome}` : "not available"}`,
+            "",
+            "| Expected | Unexpected | Flaky | Skipped |",
+            "|---|---|---|---|",
+            `| ${counts.join(" | ")} |`,
+            "",
+            // For example, a web server that did not start: no test fails, but the run does.
+            ...(globalErrors ? [`⚠️ Playwright errors outside tests: ${globalErrors}`, ""] : []),
+          ].join("\n"));
+          EOF
